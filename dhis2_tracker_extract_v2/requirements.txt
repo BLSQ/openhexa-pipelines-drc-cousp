@@ -1,0 +1,5 @@
+openhexa-sdk>=2.21.0
+openhexa-toolbox>=2.11.1
+polars>=1.41.2,<2
+pyarrow>=24.0.0
+pandas>=2.0
