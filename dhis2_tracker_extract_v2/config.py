@@ -32,7 +32,7 @@ UPSERT_KEY = "event_id"
 DELETED_FLAGS = ("deleted", "enrollment_deleted")
 
 # Dossier du pipeline dans les fichiers du workspace (relatif à workspace.files_path).
-BASE_DIR = "pipelines/dhis2_tracker_extract"
+BASE_DIR = "pipelines/dhis2_tracker_extract_v2"
 
 # Taille maximale d'un lot extrait, en points de données (lignes événement x data element).
 # Borne la mémoire de l'extraction : à ajuster d'après les logs [RAM …].
