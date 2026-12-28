@@ -15,8 +15,19 @@ Méthode, mois par mois (mois de ``created_at`` = un fichier v2) :
 3. pour les ``event_id`` communs : lignes ``(event_id, data_element_id)`` d'un
    seul côté, puis nombre de valeurs différentes par colonne commune.
 
+Les écarts de valeurs sont séparés en deux familles :
+
+- **événement** : colonnes de l'événement lui-même et de son décodage
+  (``value``, ``value_norm``, dates, catalogue DE, niveaux géographiques). Un
+  écart ici est un vrai problème de parité ;
+- **références** : enrôlement (``enrolled_at``, ``enrollment_org_unit``) et
+  tracked entity (``*_tei``, attributs). La v2 reconstruit ``processed/`` avec
+  la dernière version des références ; la v1 garde celle de la dernière
+  extraction de l'événement. Un écart ici est attendu (v1 périmée).
+
 Les colonnes présentes d'un seul côté sont listées (attendu après un
-``full_refresh`` v2 : les colonnes obsolètes de la v1 ne sont plus là).
+``full_refresh`` v2 : les colonnes obsolètes de la v1 ne sont plus là), et un
+total d'écarts par colonne, tous mois confondus, termine chaque programme.
 """
 
 from __future__ import annotations
@@ -36,6 +47,42 @@ V1_STATE_TABLE = "dhis2_extract_state"
 MARGIN_HOURS = 6  # couvre le décalage horaire serveur DHIS2 / UTC et les runs en cours
 ROW_KEY = ["event_id", "data_element_id"]
 SHOW = 10  # nombre d'exemples affichés par écart
+# Colonnes issues de l'événement et de son décodage (le reste vient des références).
+EVENT_COLUMNS = {
+    "event_id",
+    "status",
+    "program_id",
+    "tracked_entity_id",
+    "program_stage_id",
+    "enrollment_id",
+    "organisation_unit_id",
+    "occurred_at",
+    "created_at",
+    "updated_at",
+    "data_element_id",
+    "value",
+    "value_norm",
+    "program_stage_name",
+    "data_element_name",
+    "value_type",
+    "option_set_id",
+}
+
+
+def family(col: str) -> str:
+    """Famille d'une colonne : ``événement`` ou ``références``.
+
+    Parameters
+    ----------
+    col : str
+        Nom de colonne.
+
+    Returns
+    -------
+    str
+        ``événement`` (y compris ``level_N_name``) ou ``références``.
+    """
+    return "événement" if col in EVENT_COLUMNS or col.startswith("level_") else "références"
 
 
 @cache
@@ -102,7 +149,9 @@ def read_v1_month(table: str, month: str) -> pl.DataFrame:
         query = f'SELECT * FROM "{table}" WHERE created_at >= :start AND created_at < :end'
         params = {"start": start, "end": end}
     with engine().connect() as conn:
-        return pl.read_database(query, conn, execute_options={"parameters": params})
+        # types déduits de toutes les lignes : une colonne d'attribut nulle sur les premières
+        # lignes serait typée Null, puis la première valeur texte ferait échouer la lecture
+        return pl.read_database(query, conn, execute_options={"parameters": params}, infer_schema_length=None)
 
 
 def stable(df: pl.DataFrame, cutoff: datetime) -> set[str]:
@@ -153,7 +202,7 @@ def comparable(df: pl.DataFrame, columns: list[str], ref: pl.DataFrame) -> pl.Da
     return df.select(exprs)
 
 
-def compare_month(program: str, month_file: Path, cutoff: datetime) -> dict:
+def compare_month(program: str, month_file: Path, cutoff: datetime) -> tuple[dict, dict[str, int]]:
     """Compare un mois v2 au même mois v1.
 
     Parameters
@@ -167,8 +216,8 @@ def compare_month(program: str, month_file: Path, cutoff: datetime) -> dict:
 
     Returns
     -------
-    dict
-        Compteurs d'écarts du mois.
+    tuple[dict, dict[str, int]]
+        Compteurs d'écarts du mois, et nombre d'écarts par colonne.
     """
     month = month_file.stem
     v2 = pl.read_parquet(month_file)
@@ -200,7 +249,8 @@ def compare_month(program: str, month_file: Path, cutoff: datetime) -> dict:
         "v2 seul": len(only_v2),
         "lignes v1 seul": rows_only_v1.height,
         "lignes v2 seul": rows_only_v2.height,
-        "valeurs différentes": sum(col_diffs.values()),
+        "écarts événement": sum(n for col, n in col_diffs.items() if family(col) == "événement"),
+        "écarts références": sum(n for col, n in col_diffs.items() if family(col) == "références"),
     }
     if only_v1 or only_v2 or rows_only_v1.height or rows_only_v2.height or col_diffs:
         print(f"\n--- {program} {month} ---")
@@ -214,8 +264,11 @@ def compare_month(program: str, month_file: Path, cutoff: datetime) -> dict:
             print("lignes v2 seul :", rows_only_v2.select(ROW_KEY).head(SHOW))
         for col, n in col_diffs.items():
             sample = joined.filter(pl.col(col).ne_missing(pl.col(f"{col}_v2")))
-            print(f"colonne {col} : {n} écart(s)", sample.select([*ROW_KEY, col, f"{col}_v2"]).head(SHOW))
-    return result
+            print(
+                f"colonne {col} ({family(col)}) : {n} écart(s)",
+                sample.select([*ROW_KEY, col, f"{col}_v2"]).head(SHOW),
+            )
+    return result, col_diffs
 
 
 def compare_program(program: str) -> pl.DataFrame | None:
@@ -240,8 +293,21 @@ def compare_program(program: str) -> pl.DataFrame | None:
     v2_cols = {col for f in folder.glob("*.parquet") for col in pl.scan_parquet(f).collect_schema()}
     print(f"colonnes v1 seul : {sorted(v1_cols - v2_cols)}")
     print(f"colonnes v2 seul : {sorted(v2_cols - v1_cols)}")
-    summary = pl.DataFrame([compare_month(program, f, cutoff) for f in sorted(folder.glob("*.parquet"))])
+    rows, totals = [], {}
+    for month_file in sorted(folder.glob("*.parquet")):
+        result, col_diffs = compare_month(program, month_file, cutoff)
+        rows.append(result)
+        for col, n in col_diffs.items():
+            totals[col] = totals.get(col, 0) + n
+    summary = pl.DataFrame(rows)
     print(summary)
+    if totals:
+        by_column = pl.DataFrame(
+            {"colonne": list(totals), "famille": [family(c) for c in totals], "écarts": list(totals.values())}
+        ).sort(["famille", "écarts"], descending=[False, True])
+        with pl.Config(tbl_rows=-1, fmt_str_lengths=60):
+            print("\nÉcarts par colonne, tous mois confondus :")
+            print(by_column)
     return summary
 
 
