@@ -358,6 +358,7 @@ def get_tracked_entities(
     program_uid: str,
     tracked_entity_ids: list[str] | None = None,
     page_size: int = config.TEI_PAGE_SIZE,
+    updated_after: str | None = None,
 ) -> pl.DataFrame:
     """Extrait les tracked entities d'un programme avec leurs attributs.
 
@@ -376,6 +377,9 @@ def get_tracked_entities(
         événements extraits). ``None`` = tous les TEI du programme.
     page_size : int, optional
         Taille de page de la pagination complète.
+    updated_after : str, optional
+        Ne garde que les TEI modifiés après cet horodatage (``updatedAfter``),
+        pour reprendre les attributs corrigés sans modification d'événement.
 
     Returns
     -------
@@ -393,6 +397,7 @@ def get_tracked_entities(
             "program": program_uid,
             names["ou_mode"]: "ACCESSIBLE",
             "fields": "trackedEntity,orgUnit,createdAt,updatedAt,attributes",
+            **({"updatedAfter": updated_after} if updated_after else {}),
         },
         names["trackedEntities"],
         tracked_entity_ids,
@@ -439,6 +444,7 @@ def get_enrollments(
     org_unit_parent: str = config.ORG_UNIT_PARENT,
     enrollment_ids: list[str] | None = None,
     page_size: int = config.PAGE_SIZE,
+    updated_after: str | None = None,
 ) -> pl.DataFrame:
     """Extrait les enrôlements d'un programme (date d'inscription par cas).
 
@@ -460,6 +466,10 @@ def get_enrollments(
         par les événements extraits). ``None`` = tous les enrôlements.
     page_size : int, optional
         Taille de page de la pagination complète.
+    updated_after : str, optional
+        Ne garde que les enrôlements modifiés après cet horodatage
+        (``updatedAfter``) : enrôlements clôturés ou supprimés sans
+        modification d'événement.
 
     Returns
     -------
@@ -480,6 +490,7 @@ def get_enrollments(
             names["ou_mode"]: "DESCENDANTS",
             "includeDeleted": "true",
             "fields": config.ENROLLMENT_FIELDS,
+            **({"updatedAfter": updated_after} if updated_after else {}),
         },
         names["enrollments"],
         enrollment_ids,
@@ -1125,6 +1136,52 @@ def fetch_references(
     if n_sans_enrolement:
         # enrollment_deleted restera nul : ces lignes sont conservées à l'écriture.
         log(f"{n_sans_enrolement} enrôlement(s) référencé(s) par les événements introuvable(s)")
+    return df_enrollments, df_tei
+
+
+def fetch_updated_references(
+    tracker: DHIS2,
+    program_uid: str,
+    updated_after: str,
+    org_unit_parent: str = config.ORG_UNIT_PARENT,
+    log: Callable[[str], None] | None = None,
+) -> tuple[pl.DataFrame, pl.DataFrame]:
+    """Extrait les enrôlements et tracked entities modifiés depuis un horodatage.
+
+    Sert à propager une modification d'enrôlement ou d'attribut TEI faite sans
+    modifier d'événement (que l'extraction par événements ne voit pas). Pas de
+    borne haute (``updatedBefore`` n'existe pas pour les enrôlements) : une
+    référence modifiée pendant le run est prise dès maintenant, et reprise au
+    run suivant sans effet de bord.
+
+    Parameters
+    ----------
+    tracker : DHIS2
+        Client DHIS2 authentifié.
+    program_uid : str
+        UID du programme tracker.
+    updated_after : str
+        Filigrane du programme (``AAAA-MM-JJTHH:MM:SS``).
+    org_unit_parent : str, optional
+        Org unit racine (filtre des enrôlements, comme :func:`fetch_references`).
+    log : Callable[[str], None], optional
+        Journalise les volumes.
+
+    Returns
+    -------
+    tuple[pl.DataFrame, pl.DataFrame]
+        ``(df_enrollments, df_tei)`` modifiés (cf. :func:`get_enrollments`,
+        :func:`get_tracked_entities`).
+    """
+    log = log or (lambda _msg: None)
+    df_enrollments = get_enrollments(
+        tracker, program_uid, org_unit_parent=org_unit_parent, updated_after=updated_after
+    )
+    df_tei = get_tracked_entities(tracker, program_uid, updated_after=updated_after)
+    log(
+        f"Références modifiées depuis {updated_after} : enrôlements : {df_enrollments.height} ; "
+        f"tracked entities : {df_tei.height}"
+    )
     return df_enrollments, df_tei
 
 

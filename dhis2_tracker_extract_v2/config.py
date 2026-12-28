@@ -35,8 +35,13 @@ DELETED_FLAGS = ("deleted", "enrollment_deleted")
 BASE_DIR = "pipelines/dhis2_tracker_extract_v2"
 
 # Taille maximale d'un lot extrait, en points de données (lignes événement x data element).
-# Borne la mémoire de l'extraction : à ajuster d'après les logs [RAM …].
-MAX_ROWS_PER_BATCH = 500_000
+# Borne la mémoire de l'extraction et le travail perdu en cas d'arrêt : à ajuster d'après les
+# logs [RAM …] (~2 Go par million de lignes à l'enrichissement, pod de 30 Go).
+MAX_ROWS_PER_BATCH = 1_000_000
+
+# Reconstruction d'un mois de processed/ : lignes enrichies par morceau. Un mois plus grand est
+# traité en plusieurs morceaux, réunis en flux dans le fichier mensuel.
+REBUILD_CHUNK_ROWS = 3_000_000
 
 # Un verrou dont le battement n'a pas bougé depuis ce délai est considéré mort.
 LOCK_STALE_MINUTES = 60

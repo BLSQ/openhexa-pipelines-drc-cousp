@@ -88,7 +88,7 @@ def test_merge_ecarte_les_supprimes_comme_la_v1(tmp_path: Path) -> None:
 
 
 def test_merge_compile_garde_les_supprimes(tmp_path: Path) -> None:
-    """Sans drop_deleted (compiled/), les supprimés restent avec leur drapeau."""
+    """Sans drop_deleted (latest/), les supprimés restent avec leur drapeau."""
     out = tmp_path / "out"
     b1 = _batch(tmp_path / "b1.parquet", [("e1", NOV, "v1"), ("e2", NOV, "v1")], deleted=[False, True])
     storage.merge_into_monthly([b1], out, key="event_id", schema=SCHEMA)
@@ -166,3 +166,78 @@ def test_verrou_actif_mort_et_libere(tmp_path: Path) -> None:
 
     second.release()
     assert second.holder() is None
+
+
+def _raw_events(path: Path, rows: list[tuple[str, str, str, datetime]]) -> None:
+    """Écrit des événements bruts minimaux (event_id, tracked_entity_id, enrollment_id, created_at)."""
+    pl.DataFrame(
+        {
+            "event_id": [r[0] for r in rows],
+            "tracked_entity_id": [r[1] for r in rows],
+            "enrollment_id": [r[2] for r in rows],
+            "created_at": [r[3] for r in rows],
+        },
+        schema_overrides={"created_at": pl.Datetime("us")},
+    ).write_parquet(path)
+
+
+def _ids(path: Path, col: str, ids: list[str]) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    pl.DataFrame({col: ids}).write_parquet(path)
+
+
+def test_affected_months_evenements_et_references(tmp_path: Path) -> None:
+    """Mois des événements de la file, plus mois compilés liés à une référence de la file."""
+    paths = storage.ProgramPaths(tmp_path, "prog")
+    latest = paths.latest("events")
+    latest.mkdir(parents=True)
+    _raw_events(latest / "2026-09.parquet", [("e1", "t1", "en1", datetime(2026, 9, 1))])
+    _raw_events(latest / "2026-10.parquet", [("e2", "t2", "en2", datetime(2026, 10, 1))])
+    _raw_events(latest / "2026-11.parquet", [("e3", "t3", "en3", datetime(2026, 11, 1))])
+    _raw_events(latest / "unknown.parquet", [("e4", "t4", "en4", None)])
+    assert storage.latest_months(paths) == ["2026-09", "2026-10", "2026-11", "unknown"]
+    assert storage.affected_months(paths) == []  # file vide : rien à reconstruire
+
+    queue = paths.queue("events")
+    queue.mkdir(parents=True)
+    _raw_events(queue / "prog_20261224T000000_b001.parquet", [("e5", "t5", "en5", datetime(2026, 12, 2))])
+    _ids(paths.queue("tracked_entities") / "prog_20261224T000000_r001.parquet", "tracked_entity_id", ["t2"])
+    _ids(paths.queue("enrollments") / "prog_20261224T000000_r001.parquet", "enrollment_id", ["en4"])
+    assert storage.affected_months(paths) == ["2026-10", "2026-12", "unknown"]
+
+    storage.clear_queue(paths)
+    assert all(not storage.list_parquet(paths.queue(k)) for k in storage.KINDS)
+    assert storage.affected_months(paths) == []
+
+
+def test_lots_de_references_tries_apres_les_lots_d_evenements() -> None:
+    """Le lot de références d'un run est fusionné après ses lots d'événements, avant le run suivant."""
+    names = [
+        storage.batch_file_name("prog", "20261225T000000", 1),
+        storage.batch_file_name("prog", "20261224T000000", 1, prefix="r"),
+        storage.batch_file_name("prog", "20261224T000000", 2),
+    ]
+    assert sorted(names) == [
+        "prog_20261224T000000_b002.parquet",
+        "prog_20261224T000000_r001.parquet",
+        "prog_20261225T000000_b001.parquet",
+    ]
+
+
+def test_write_parts_atomic_un_ou_plusieurs_morceaux(tmp_path: Path) -> None:
+    """Un morceau est renommé ; plusieurs sont réunis dans l'ordre et supprimés."""
+    parts = []
+    for i, values in enumerate((["a", "b"], ["c"], ["d"])):
+        part = tmp_path / "staging" / f"{i:04d}.parquet"
+        storage.write_parquet_atomic(pl.DataFrame({"value": values}), part)
+        parts.append(part)
+
+    storage.write_parts_atomic(parts, tmp_path / "out" / "2026-11.parquet")
+    assert pl.read_parquet(tmp_path / "out" / "2026-11.parquet")["value"].to_list() == ["a", "b", "c", "d"]
+    assert not any(p.exists() for p in parts)
+    assert not list((tmp_path / "out").glob(".*.tmp"))
+
+    single = tmp_path / "staging" / "0000.parquet"
+    storage.write_parquet_atomic(pl.DataFrame({"value": ["z"]}), single)
+    storage.write_parts_atomic([single], tmp_path / "out" / "2026-11.parquet")
+    assert pl.read_parquet(tmp_path / "out" / "2026-11.parquet")["value"].to_list() == ["z"]

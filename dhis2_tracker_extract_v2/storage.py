@@ -5,14 +5,15 @@ Arborescence (sous ``workspace.files_path / config.BASE_DIR``) ::
     metadata/<nom>.parquet                         écrasés à chaque run
     state/watermarks.json                          {programme: début du dernier run réussi}
     state/run.lock                                 verrou avec battement
-    data/raw/<programme>/<kind>/retrieved/*.parquet  file d'attente (un fichier par lot)
-    data/raw/<programme>/<kind>/compiled/<AAAA-MM>.parquet
-    data/processed/<programme>/<AAAA-MM>.parquet
-    data/_rebuild/<programme>/...                  rechargement complet en cours
+    data/processed/<programme>/<AAAA-MM>.parquet   données finales, reconstruites depuis latest/
+    data/latest/<programme>/<kind>/<AAAA-MM>.parquet  dernière version brute de chaque enregistrement
+    data/_queue/<programme>/<kind>/*.parquet       file d'attente (un fichier par lot)
+    data/_rebuild/<programme>/{processed,latest/<kind>}/  rechargement complet en cours
 
 ``kind`` vaut ``events``, ``enrollments`` ou ``tracked_entities``. Les fichiers
 mensuels sont partitionnés par **mois de** ``created_at`` (jamais modifié par
-DHIS2) : un enregistrement reste toujours dans le même fichier.
+DHIS2) : un enregistrement reste toujours dans le même fichier. Un mois de
+``processed/`` correspond au même mois de ``latest/<programme>/events``.
 """
 
 from __future__ import annotations
@@ -60,9 +61,9 @@ class ProgramPaths:
     program : str
         Nom court du programme.
     rebuild : bool
-        Vrai pendant un rechargement complet : ``compiled/`` et ``processed/``
-        pointent vers ``data/_rebuild/<programme>/`` (``retrieved/`` reste la
-        file d'attente habituelle).
+        Vrai pendant un rechargement complet : ``latest/`` et ``processed/``
+        pointent vers ``data/_rebuild/<programme>/`` (``_queue/`` reste la file
+        d'attente habituelle).
     """
 
     base: Path
@@ -70,19 +71,16 @@ class ProgramPaths:
     rebuild: bool = False
 
     @property
-    def _live_root(self) -> Path:
+    def _data(self) -> Path:
         return self.base / "data"
 
     @property
-    def _rebuild_root(self) -> Path:
-        return self.base / "data" / "_rebuild" / self.program
+    def rebuild_root(self) -> Path:
+        """Dossier du rechargement complet en cours : ``data/_rebuild/<programme>``."""
+        return self._data / "_rebuild" / self.program
 
-    @property
-    def _root(self) -> Path:
-        return self._rebuild_root if self.rebuild else self._live_root
-
-    def retrieved(self, kind: str) -> Path:
-        """Dossier des lots extraits en attente.
+    def queue(self, kind: str) -> Path:
+        """Dossier des lots extraits en attente (toujours vivant).
 
         Parameters
         ----------
@@ -92,12 +90,12 @@ class ProgramPaths:
         Returns
         -------
         Path
-            Le dossier ``retrieved/``.
+            ``data/_queue/<programme>/<kind>``.
         """
-        return self._live_root / "raw" / self.program / kind / "retrieved"
+        return self._data / "_queue" / self.program / kind
 
-    def compiled(self, kind: str) -> Path:
-        """Dossier des fichiers bruts mensuels.
+    def latest(self, kind: str) -> Path:
+        """Dossier des fichiers bruts mensuels (dernière version de chaque enregistrement).
 
         Parameters
         ----------
@@ -107,20 +105,25 @@ class ProgramPaths:
         Returns
         -------
         Path
-            Le dossier ``compiled/`` (version reconstruite pendant un rechargement).
+            ``data/latest/<programme>/<kind>``, ou
+            ``data/_rebuild/<programme>/latest/<kind>`` pendant un rechargement.
         """
-        return self._root / "raw" / self.program / kind / "compiled"
+        if self.rebuild:
+            return self.rebuild_root / "latest" / kind
+        return self._data / "latest" / self.program / kind
 
     def processed(self) -> Path:
-        """Dossier des fichiers traités mensuels.
+        """Dossier des fichiers traités mensuels (données finales).
 
         Returns
         -------
         Path
-            Le dossier ``processed/<programme>/`` (version reconstruite pendant
-            un rechargement).
+            ``data/processed/<programme>``, ou
+            ``data/_rebuild/<programme>/processed`` pendant un rechargement.
         """
-        return self._root / "processed" / self.program
+        if self.rebuild:
+            return self.rebuild_root / "processed"
+        return self._data / "processed" / self.program
 
     def staging(self) -> Path:
         """Dossier temporaire des lots enrichis avant fusion.
@@ -133,8 +136,8 @@ class ProgramPaths:
         return self.processed() / "_staging"
 
 
-def batch_file_name(program: str, run_id: str, batch_no: int) -> str:
-    """Nom d'un fichier de lot, triable par run puis par numéro de lot.
+def batch_file_name(program: str, run_id: str, batch_no: int, prefix: str = "b") -> str:
+    """Nom d'un fichier de lot, triable par run puis par type et numéro de lot.
 
     Parameters
     ----------
@@ -144,13 +147,16 @@ def batch_file_name(program: str, run_id: str, batch_no: int) -> str:
         Début du run (``AAAAMMJJTHHMMSS``).
     batch_no : int
         Numéro du lot dans le run.
+    prefix : str, optional
+        ``b`` pour un lot d'événements, ``r`` pour les références modifiées :
+        ``r`` est trié après ``b``, donc fusionné en dernier (le plus récent).
 
     Returns
     -------
     str
         Par exemple ``mve_notification_20261224T060012_b001.parquet``.
     """
-    return f"{program}_{run_id}_b{batch_no:03d}.parquet"
+    return f"{program}_{run_id}_{prefix}{batch_no:03d}.parquet"
 
 
 def list_parquet(folder: Path) -> list[Path]:
@@ -213,7 +219,7 @@ def _month_expr(col: str) -> pl.Expr:
     return pl.col(col).dt.strftime("%Y-%m").fill_null(UNKNOWN_MONTH)
 
 
-def _active_rows(columns: Collection[str]) -> pl.Expr:
+def active_rows(columns: Collection[str]) -> pl.Expr:
     """Lignes actives : ni événement ni enrôlement supprimé (nul = faux).
 
     Même règle que l'upsert de la v1 (``NOT (COALESCE(deleted, FALSE) OR
@@ -298,7 +304,7 @@ def merge_into_monthly(
         if target.exists():
             parts.append(pl.read_parquet(target).filter(~pl.col(key).is_in(new[key].unique().implode())))
         if drop_deleted:
-            new = new.filter(_active_rows(new.columns)).drop(config.DELETED_FLAGS, strict=False)
+            new = new.filter(active_rows(new.columns)).drop(config.DELETED_FLAGS, strict=False)
         parts.append(new.drop("_file_idx", "_month"))
         out = pl.concat(parts, how="diagonal_relaxed")
         if out.is_empty():
@@ -311,6 +317,126 @@ def merge_into_monthly(
         del new, parts, out
     remove_tree(spool)
     return months
+
+
+def latest_months(paths: ProgramPaths) -> list[str]:
+    """Mois présents dans ``latest/events`` (tous les mois à reconstruire).
+
+    Parameters
+    ----------
+    paths : ProgramPaths
+        Chemins du programme.
+
+    Returns
+    -------
+    list[str]
+        Mois triés (``AAAA-MM`` ou ``unknown``).
+    """
+    return [f.stem for f in list_parquet(paths.latest("events"))]
+
+
+def _distinct(files: list[Path], col: str) -> list[str]:
+    """Valeurs distinctes non nulles d'une colonne sur plusieurs fichiers.
+
+    Parameters
+    ----------
+    files : list[Path]
+        Fichiers parquet (lus en ne gardant que ``col``).
+    col : str
+        Colonne lue.
+
+    Returns
+    -------
+    list[str]
+        Valeurs distinctes.
+    """
+    if not files:
+        return []
+    lf = pl.concat([pl.scan_parquet(f).select(col) for f in files])
+    return lf.drop_nulls().unique().collect()[col].to_list()
+
+
+def affected_months(paths: ProgramPaths) -> list[str]:
+    """Mois de ``processed/`` à reconstruire d'après la file ``_queue/``.
+
+    Union de :
+
+    - mois de ``created_at`` des événements extraits ;
+    - mois de ``latest/events`` contenant un événement dont l'enrôlement ou le
+      tracked entity figure dans la file (modifié, ou ramené avec un événement
+      modifié) : ses autres événements doivent reprendre la nouvelle version.
+
+    À appeler **après** la compilation, pour que ``latest/events`` contienne
+    aussi les événements du run. Seules trois colonnes de ``latest/events``
+    sont lues.
+
+    Parameters
+    ----------
+    paths : ProgramPaths
+        Chemins du programme.
+
+    Returns
+    -------
+    list[str]
+        Mois triés (``AAAA-MM`` ou ``unknown``).
+    """
+    months: set[str] = set()
+    event_files = list_parquet(paths.queue("events"))
+    if event_files:
+        lf = pl.concat(
+            [pl.scan_parquet(f).select(_month_expr(MONTH_COL).alias("_month")) for f in event_files]
+        )
+        months.update(lf.unique().collect()["_month"].to_list())
+
+    tei_ids = _distinct(list_parquet(paths.queue("tracked_entities")), "tracked_entity_id")
+    enrollment_ids = _distinct(list_parquet(paths.queue("enrollments")), "enrollment_id")
+    if tei_ids or enrollment_ids:
+        linked = pl.col("tracked_entity_id").is_in(tei_ids) | pl.col("enrollment_id").is_in(enrollment_ids)
+        for path in list_parquet(paths.latest("events")):
+            if path.stem in months:
+                continue
+            hits = pl.scan_parquet(path).select("tracked_entity_id", "enrollment_id").filter(linked)
+            if hits.select(pl.len()).collect().item():
+                months.add(path.stem)
+    return sorted(months)
+
+
+def clear_queue(paths: ProgramPaths) -> None:
+    """Vide la file ``_queue/`` des trois types, une fois ``processed/`` reconstruit.
+
+    Parameters
+    ----------
+    paths : ProgramPaths
+        Chemins du programme.
+    """
+    for kind in KINDS:
+        for path in list_parquet(paths.queue(kind)):
+            path.unlink()
+
+
+def write_parts_atomic(parts: list[Path], target: Path) -> None:
+    """Réunit des morceaux parquet en un seul fichier, en flux, puis le met en place.
+
+    Un seul morceau est simplement renommé ; plusieurs sont concaténés sans
+    tout charger en mémoire (``sink_parquet``) dans un fichier temporaire, qui
+    remplace ensuite la cible.
+
+    Parameters
+    ----------
+    parts : list[Path]
+        Morceaux, dans l'ordre (au moins un).
+    target : Path
+        Fichier cible (dossier créé au besoin).
+    """
+    target.parent.mkdir(parents=True, exist_ok=True)
+    if len(parts) == 1:
+        Path(parts[0]).replace(target)
+        return
+    tmp = target.with_name(f".{target.name}.tmp")
+    pl.concat([pl.scan_parquet(p) for p in parts], how="diagonal_relaxed").sink_parquet(tmp)
+    Path(tmp).replace(target)
+    for part in parts:
+        Path(part).unlink()
 
 
 def scan_monthly(folder: Path) -> pl.LazyFrame | None:
@@ -367,7 +493,7 @@ def swap_rebuild(paths: ProgramPaths) -> None:
         Chemins du programme en mode reconstruction (``rebuild=True``).
     """
     live = ProgramPaths(paths.base, paths.program)
-    pairs = [(paths.compiled(k), live.compiled(k)) for k in KINDS] + [(paths.processed(), live.processed())]
+    pairs = [(paths.latest(k), live.latest(k)) for k in KINDS] + [(paths.processed(), live.processed())]
     for new_dir, live_dir in pairs:
         rebuilt = {p.name: p for p in list_parquet(new_dir)}
         for stale in list_parquet(live_dir):
@@ -376,7 +502,7 @@ def swap_rebuild(paths: ProgramPaths) -> None:
         live_dir.mkdir(parents=True, exist_ok=True)
         for name, path in rebuilt.items():
             Path(path).replace(live_dir / name)
-    remove_tree(paths.base / "data" / "_rebuild" / paths.program)
+    remove_tree(paths.rebuild_root)
 
 
 def _state_file(base: Path) -> Path:

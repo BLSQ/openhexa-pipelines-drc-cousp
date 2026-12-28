@@ -6,8 +6,9 @@ import contracts
 import polars as pl
 import pytest
 
-# Types des tables v1 en base (mve_notification_events / mve_contacts_events, lus le 2026-12-24).
-V1_DB_TYPES = {
+# Types attendus pour chaque colonne fixe des fichiers traités, exprimés en types PostgreSQL : ce sont
+# ceux que les consommateurs lisent aujourd'hui (repris des tables v1, relevés le 2026-12-24).
+EXPECTED_DB_TYPES = {
     "event_id": "text",
     "status": "text",
     "program_id": "text",
@@ -33,9 +34,10 @@ V1_DB_TYPES = {
 POLARS_TO_PG = {pl.String: "text", pl.Datetime("us"): "timestamp without time zone", pl.Date: "date"}
 
 
-def test_schema_traite_identique_aux_types_v1() -> None:
-    """Le contrat des fichiers traités reprend exactement les types des tables v1."""
-    assert {col: POLARS_TO_PG[dtype] for col, dtype in contracts.PROCESSED_SCHEMA.items()} == V1_DB_TYPES
+def test_schema_traite_types_attendus() -> None:
+    """Le contrat des fichiers traités donne exactement les types attendus, colonne par colonne."""
+    actual = {col: POLARS_TO_PG[dtype] for col, dtype in contracts.PROCESSED_SCHEMA.items()}
+    assert actual == EXPECTED_DB_TYPES
     assert pl.String == contracts.DYNAMIC_DTYPE
 
 

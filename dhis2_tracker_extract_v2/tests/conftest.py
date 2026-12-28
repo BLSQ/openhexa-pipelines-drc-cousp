@@ -55,13 +55,11 @@ class FakeApi:
         if endpoint == "tracker/events":
             items = self._events(params)
         elif endpoint == "tracker/enrollments":
-            wanted = set(params.get("enrollments", "").split(","))
-            items = [e for e in self.enrollments if e["enrollment"] in wanted]
+            items = self._references(self.enrollments, "enrollment", "enrollments", params)
             if params.get("includeDeleted") != "true":
                 items = [e for e in items if not e.get("deleted")]
         else:
-            wanted = set(params.get("trackedEntities", "").split(","))
-            items = [t for t in self.teis if t["trackedEntity"] in wanted]
+            items = self._references(self.teis, "trackedEntity", "trackedEntities", params)
         size, page = params["pageSize"], params["page"]
         return {key: items[(page - 1) * size : page * size], "pager": {"page": page}}
 
@@ -86,6 +84,22 @@ class FakeApi:
                 e for e in items if e.get("occurredAt") and e["occurredAt"][:10] <= params["occurredBefore"]
             ]
         return items
+
+    def _references(self, items: list[dict], id_key: str, uid_param: str, params: dict) -> list[dict]:
+        """Enrôlements ou TEI : filtre par liste d'UID, sinon par ``updatedAfter``.
+
+        Returns
+        -------
+        list[dict]
+            Éléments retenus.
+        """
+        if uid_param in params:
+            wanted = set(params[uid_param].split(","))
+            return [i for i in items if i[id_key] in wanted]
+        if params.get("updatedAfter"):
+            bound = _ts(params["updatedAfter"])
+            return [i for i in items if self._after(_ts(i["updatedAt"]), bound)]
+        return list(items)
 
     def _after(self, value: datetime, bound: datetime) -> bool:
         """``value`` après ``bound`` selon la sémantique choisie (``>=`` ou ``>``).

@@ -68,6 +68,15 @@ from openhexa.toolbox.dhis2 import DHIS2
     default=False,
     required=False,
 )
+@parameter(
+    "rebuild_processed_only",
+    type=bool,
+    name="Reconstruire processed/ sans extraction",
+    help="Reconstruit tous les fichiers de processed/ depuis latest/ (après un changement de "
+    "libellés d'options ou de hiérarchie), sans extraire d'événements ni avancer le filigrane.",
+    default=False,
+    required=False,
+)
 def dhis2_tracker_extract_v2(
     dhis_con: DHIS2Connection,
     program_uids: list[str] | None = None,
@@ -75,10 +84,13 @@ def dhis2_tracker_extract_v2(
     occurred_after: str | None = None,
     occurred_before: str | None = None,
     full_refresh: bool = False,
+    rebuild_processed_only: bool = False,
 ) -> None:
     """Extrait des programmes tracker DHIS2 en fichiers parquet (bruts et traités)."""
     # 1. Paramètres
-    run = resolve_run_config(program_uids, org_unit_parent, occurred_after, occurred_before, full_refresh)
+    run = resolve_run_config(
+        program_uids, org_unit_parent, occurred_after, occurred_before, full_refresh, rebuild_processed_only
+    )
 
     lock = storage.RunLock(run.base, run.run_id)
     if not lock.acquire():
@@ -89,7 +101,7 @@ def dhis2_tracker_extract_v2(
         tracker = connect_dhis2(dhis_con)
         # 3. Métadonnées
         meta = load_metadata(tracker, run)
-        # 4 à 7, programme par programme : un échec n'arrête pas les autres.
+        # 4 à 8, programme par programme : un échec n'arrête pas les autres.
         failed = [
             short_name
             for program_uid, short_name in meta.programs.items()
@@ -119,6 +131,8 @@ class RunConfig:
         Début du run (UTC).
     base : Path
         Dossier du pipeline dans les fichiers du workspace.
+    rebuild_processed_only : bool
+        Reconstruit processed/ depuis latest/, sans extraction ni filigrane.
     """
 
     program_uids: list[str]
@@ -128,6 +142,7 @@ class RunConfig:
     full_refresh: bool
     started_at: datetime
     base: Path
+    rebuild_processed_only: bool = False
 
     @property
     def manual_window(self) -> bool:
@@ -214,6 +229,7 @@ def resolve_run_config(
     occurred_after: str | None,
     occurred_before: str | None,
     full_refresh: bool,
+    rebuild_processed_only: bool = False,
 ) -> RunConfig:
     """Étape 1 : valide les paramètres et fixe le début du run.
 
@@ -227,14 +243,27 @@ def resolve_run_config(
         Fenêtre manuelle (``YYYY-MM-DD``).
     full_refresh : bool
         Rechargement complet.
+    rebuild_processed_only : bool, optional
+        Reconstruction de processed/ seule (sans extraction).
 
     Returns
     -------
     RunConfig
         Paramètres validés.
+
+    Raises
+    ------
+    ValueError
+        Si une date est mal formée, ou si la reconstruction seule est combinée
+        avec un rechargement complet ou une fenêtre manuelle.
     """
     validate_date(occurred_after, "occurred_after")
     validate_date(occurred_before, "occurred_before")
+    if rebuild_processed_only and (full_refresh or occurred_after or occurred_before):
+        raise ValueError(
+            "« Reconstruire processed/ sans extraction » ne se combine ni avec le rechargement "
+            "complet ni avec une fenêtre manuelle."
+        )
     return RunConfig(
         program_uids=list(dict.fromkeys(program_uids or config.PROGRAMS)),
         org_unit_parent=org_unit_parent or config.ORG_UNIT_PARENT,
@@ -243,6 +272,7 @@ def resolve_run_config(
         full_refresh=full_refresh,
         started_at=datetime.now(UTC),
         base=Path(workspace.files_path) / config.BASE_DIR,
+        rebuild_processed_only=rebuild_processed_only,
     )
 
 
@@ -310,7 +340,7 @@ def process_program(
     short_name: str,
     lock: storage.RunLock,
 ) -> bool:
-    """Étapes 4 à 7 pour un programme : extraction, enrichissement, compilation, filigrane.
+    """Étapes 4 à 8 pour un programme : extraction, compilation, traitement, filigrane.
 
     Parameters
     ----------
@@ -359,7 +389,13 @@ def run_program_steps(
     lock: storage.RunLock,
     log: Callable[[str], None],
 ) -> tuple[int, list[str]]:
-    """Enchaîne les étapes 4 à 7 d'un programme, chacune nommée pour les erreurs.
+    """Enchaîne les étapes 4 à 8 d'un programme, chacune nommée pour les erreurs.
+
+    4 extraction des événements (et de leurs références) -> ``_queue/`` ;
+    4b références modifiées depuis le filigrane (incrémental seulement) ;
+    5 compilation ``_queue/`` -> ``latest/`` ; 6 reconstruction des mois
+    concernés de ``processed/`` depuis ``latest/`` ; 7 échange du rechargement
+    complet et vidage de la file ; 8 filigrane. En reconstruction seule : 6.
 
     Parameters
     ----------
@@ -383,18 +419,29 @@ def run_program_steps(
     tuple[int, list[str]]
         Nombre de lots extraits et mois réécrits dans ``processed/``.
     """
+    if run.rebuild_processed_only:
+        log("Reconstruction de processed/ depuis latest/ (sans extraction)…")
+        with _step("traitement"):  # 6
+            months = rebuild_processed(paths, meta, storage.latest_months(paths), log, lock)
+        return 0, months
     with _step("préparation"):
         updated_after = prepare_program(run, paths)
-    log(f"Extraction ({program_uid}) — {describe_mode(run, updated_after)}…")
+    log(f"Extraction ({program_uid}) — {describe_mode(run, updated_after, paths)}…")
     with _step("extraction"):  # 4
         n_batches = retrieve_program(tracker, run, paths, program_uid, updated_after, lock, log)
-    with _step("enrichissement"):  # 5
-        months = enrich_program(paths, meta, log)
-    with _step("compilation"):  # 6
+    with _step("références modifiées"):  # 4b
+        if updated_after:
+            retrieve_updated_references(tracker, run, paths, program_uid, updated_after, lock, log)
+    with _step("compilation"):  # 5
         compile_program(paths, log)
+    with _step("traitement"):  # 6
+        months = storage.latest_months(paths) if run.rebuild else storage.affected_months(paths)
+        months = rebuild_processed(paths, meta, months, log, lock)
+    with _step("finalisation"):  # 7
         if run.rebuild:
             storage.swap_rebuild(paths)
-    with _step("filigrane"):  # 7
+        storage.clear_queue(paths)
+    with _step("filigrane"):  # 8
         if not run.manual_window:
             storage.write_watermark(run.base, paths.program, run.watermark_value)
     return n_batches, months
@@ -403,10 +450,16 @@ def run_program_steps(
 def prepare_program(run: RunConfig, paths: storage.ProgramPaths) -> str | None:
     """Prépare les dossiers du programme et détermine le point de départ du curseur.
 
-    En rechargement complet, la file ``retrieved/`` et toute reconstruction
+    En rechargement complet, la file ``_queue/`` et toute reconstruction
     interrompue sont vidées (tout va être ré-extrait). Sinon, les lots restés
-    dans ``retrieved/`` après un run interrompu sont conservés : ils seront
+    dans ``_queue/`` après un run interrompu sont conservés : ils seront
     traités en premier.
+
+    Garde-fou : si ``latest/<programme>/events`` est vide (dossiers supprimés,
+    nouvelle arborescence), le filigrane est ignoré et tout l'historique est
+    extrait. Sinon un run incrémental reconstruirait les mois touchés de
+    ``processed/`` à partir d'un ``latest/`` presque vide, et y perdrait leur
+    historique.
 
     Parameters
     ----------
@@ -419,19 +472,21 @@ def prepare_program(run: RunConfig, paths: storage.ProgramPaths) -> str | None:
     -------
     str | None
         Valeur ``updatedAfter`` de départ : le filigrane en mode incrémental,
-        ``None`` en fenêtre manuelle, en rechargement complet ou à la première
-        exécution.
+        ``None`` en fenêtre manuelle, en rechargement complet, à la première
+        exécution ou si ``latest/`` est vide.
     """
     if run.rebuild:
         for kind in storage.KINDS:
-            storage.remove_tree(paths.retrieved(kind))
-        storage.remove_tree(run.base / "data" / "_rebuild" / paths.program)
-    if run.manual_window or run.full_refresh:
+            storage.remove_tree(paths.queue(kind))
+        storage.remove_tree(paths.rebuild_root)
+    if run.manual_window or run.full_refresh or not storage.latest_months(paths):
         return None
     return storage.read_watermark(run.base, paths.program)
 
 
-def describe_mode(run: RunConfig, updated_after: str | None) -> str:
+def describe_mode(
+    run: RunConfig, updated_after: str | None, paths: storage.ProgramPaths | None = None
+) -> str:
     """Libellé du mode d'extraction pour les logs.
 
     Parameters
@@ -440,6 +495,8 @@ def describe_mode(run: RunConfig, updated_after: str | None) -> str:
         Paramètres du run.
     updated_after : str | None
         Point de départ du curseur.
+    paths : storage.ProgramPaths, optional
+        Chemins du programme (pour signaler un filigrane ignoré, ``latest/`` vide).
 
     Returns
     -------
@@ -450,7 +507,11 @@ def describe_mode(run: RunConfig, updated_after: str | None) -> str:
         return f"fenêtre manuelle {run.occurred_after or '…'} → {run.occurred_before or '…'}"
     if run.rebuild:
         return "rechargement complet"
-    return f"incrémental depuis {updated_after}" if updated_after else "complet (première exécution)"
+    if updated_after:
+        return f"incrémental depuis {updated_after}"
+    if paths is not None and storage.read_watermark(run.base, paths.program):
+        return "complet (latest/ vide : filigrane ignoré)"
+    return "complet (première exécution)"
 
 
 def retrieve_program(
@@ -462,7 +523,7 @@ def retrieve_program(
     lock: storage.RunLock,
     log: Callable[[str], None],
 ) -> int:
-    """Étape 4 : extrait le programme par lots et écrit chaque lot dans ``retrieved/``.
+    """Étape 4 : extrait le programme par lots et écrit chaque lot dans ``_queue/``.
 
     Chaque lot (au plus ~``config.MAX_ROWS_PER_BATCH`` points de données) donne
     trois fichiers de même nom : événements, enrôlements et tracked entities
@@ -512,7 +573,7 @@ def retrieve_program(
         for kind, frame in frames.items():
             schema, required = storage.RAW_SCHEMAS[kind], storage.RAW_REQUIRED[kind]
             typed = contracts.enforce_schema(frame, schema, required=required)
-            storage.write_parquet_atomic(typed, paths.retrieved(kind) / name)
+            storage.write_parquet_atomic(typed, paths.queue(kind) / name)
         n_events = df_events["event_id"].n_unique()
         log(f"lot {n_batches} : {df_events.height} lignes ({n_events} événements) -> {name}")
         lock.heartbeat()
@@ -521,13 +582,97 @@ def retrieve_program(
     return n_batches
 
 
-def enrich_program(paths: storage.ProgramPaths, meta: Metadata, log: Callable[[str], None]) -> list[str]:
-    """Étape 5 : enrichit chaque lot de ``retrieved/`` et le fusionne dans ``processed/``.
+def retrieve_updated_references(
+    tracker: DHIS2,
+    run: RunConfig,
+    paths: storage.ProgramPaths,
+    program_uid: str,
+    updated_after: str,
+    lock: storage.RunLock,
+    log: Callable[[str], None],
+) -> None:
+    """Étape 4b : met en file les enrôlements et tracked entities modifiés depuis le filigrane.
 
-    Chaque lot est décodé et joint avec **ses propres** enrôlements et tracked
-    entities (même logique que la v1), écrit en ``_staging/``, puis tous les lots
-    sont fusionnés par mois au grain ``event_id`` : lignes supprimées dans DHIS2
-    écartées, drapeaux retirés (règle de l'upsert v1).
+    Une correction d'attribut TEI ou un enrôlement clôturé/supprimé sans
+    modification d'événement n'est pas vu par l'extraction des événements :
+    ces références rejoignent ``_queue/`` (lot ``r001``, fusionné après les
+    lots ``b…`` du run) et désignent, à l'étape 6, les mois à reconstruire.
+
+    Parameters
+    ----------
+    tracker : DHIS2
+        Client authentifié.
+    run : RunConfig
+        Paramètres du run.
+    paths : storage.ProgramPaths
+        Chemins du programme.
+    program_uid : str
+        UID du programme.
+    updated_after : str
+        Filigrane du programme.
+    lock : storage.RunLock
+        Verrou du run (battement après l'écriture).
+    log : Callable[[str], None]
+        Journalisation.
+    """
+    df_enrollments, df_tei = toolbox.fetch_updated_references(
+        tracker, program_uid, updated_after, org_unit_parent=run.org_unit_parent, log=log
+    )
+    name = storage.batch_file_name(paths.program, run.run_id, 1, prefix="r")
+    for kind, frame in (("enrollments", df_enrollments), ("tracked_entities", df_tei)):
+        if frame.is_empty():
+            continue
+        schema, required = storage.RAW_SCHEMAS[kind], storage.RAW_REQUIRED[kind]
+        typed = contracts.enforce_schema(frame, schema, required=required)
+        storage.write_parquet_atomic(typed, paths.queue(kind) / name)
+    lock.heartbeat()
+
+
+def compile_program(paths: storage.ProgramPaths, log: Callable[[str], None]) -> None:
+    """Étape 5 : fusionne ``_queue/`` dans les fichiers mensuels ``latest/``.
+
+    Les enregistrements supprimés sont conservés avec leur drapeau (archive de
+    l'état brut). La file n'est **pas** vidée ici : elle désigne les mois à
+    reconstruire (étape 6) et n'est vidée qu'une fois ``processed/`` à jour.
+    Un run interrompu entre-temps la refusionne au run suivant (même résultat).
+
+    Parameters
+    ----------
+    paths : storage.ProgramPaths
+        Chemins du programme.
+    log : Callable[[str], None]
+        Journalisation.
+    """
+    for kind in storage.KINDS:
+        storage.merge_into_monthly(
+            storage.list_parquet(paths.queue(kind)),
+            paths.latest(kind),
+            key=storage.RAW_KEYS[kind],
+            schema=storage.RAW_SCHEMAS[kind],
+            required=storage.RAW_REQUIRED[kind],
+            log=log,
+        )
+
+
+def rebuild_processed(
+    paths: storage.ProgramPaths,
+    meta: Metadata,
+    months: list[str],
+    log: Callable[[str], None],
+    lock: storage.RunLock | None = None,
+) -> list[str]:
+    """Étape 6 : reconstruit des mois de ``processed/`` depuis ``latest/``.
+
+    Enrôlements et tracked entities sont chargés **une fois** (tous les mois de
+    ``latest/``) puis joints à chaque mois d'événements : chaque ligne porte
+    la dernière version connue de ses références, même si l'événement n'a pas
+    changé. Tous les mois portent donc toutes les colonnes d'attributs.
+
+    **Structure homogène** : après les mois demandés, la structure (colonnes et
+    types) d'un mois reconstruit sert de référence ; tout autre mois de
+    ``processed/`` dont la structure diffère (nouvel attribut, nouveau niveau
+    géographique) est reconstruit à son tour. Tous les
+    fichiers mensuels gardent ainsi la même structure d'un run à l'autre.
 
     Parameters
     ----------
@@ -535,80 +680,77 @@ def enrich_program(paths: storage.ProgramPaths, meta: Metadata, log: Callable[[s
         Chemins du programme.
     meta : Metadata
         Métadonnées du run.
+    months : list[str]
+        Mois à reconstruire (``AAAA-MM`` ou ``unknown``).
     log : Callable[[str], None]
         Journalisation.
+    lock : storage.RunLock, optional
+        Verrou du run (battement après chaque mois).
 
     Returns
     -------
     list[str]
-        Mois réécrits dans ``processed/``.
+        Mois réécrits, y compris ceux reconstruits pour homogénéiser la structure.
     """
-    staging = paths.staging()
-    storage.remove_tree(staging)
-    for events_file in storage.list_parquet(paths.retrieved("events")):
-        df = toolbox.enrich_batch(
-            pl.read_parquet(events_file),
-            _read_batch(paths, "enrollments", events_file.name),
-            _read_batch(paths, "tracked_entities", events_file.name),
-            meta.df_stage_de,
-            meta.df_org_levels,
-            meta.de_options_map,
-            meta.multi_de,
-        )
-        df = contracts.enforce_schema(
-            df,
-            contracts.PROCESSED_SCHEMA,
-            required=contracts.PROCESSED_REQUIRED,
-            optional=contracts.FLAGS_SCHEMA,
-        )
-        storage.write_parquet_atomic(df, staging / events_file.name)
-        log(f"enrichi {events_file.name} : {df.height} lignes x {df.width} colonnes")
-        del df
-    months = storage.merge_into_monthly(
-        storage.list_parquet(staging),
-        paths.processed(),
-        key=config.UPSERT_KEY,
-        schema=contracts.PROCESSED_SCHEMA,
-        required=contracts.PROCESSED_REQUIRED,
-        drop_deleted=True,
-        log=log,
+    if not months:
+        log("aucun mois à reconstruire.")
+        return []
+    enrollments = _load_references(paths, "enrollments")
+    tracked_entities = _load_references(paths, "tracked_entities")
+    log(
+        f"{len(months)} mois à reconstruire ; références : {enrollments.height} enrôlements, "
+        f"{tracked_entities.height} tracked entities"
     )
-    storage.remove_tree(staging)
-    return months
+    storage.remove_tree(paths.staging())
+
+    def rebuild(batch: list[str]) -> None:
+        for month in batch:
+            n_rows = _rebuild_month(paths, month, enrollments, tracked_entities, meta)
+            log(f"processed/{month} : {n_rows} lignes")
+            if lock is not None:
+                lock.heartbeat()
+
+    rebuild(months)
+    stale = _months_with_other_structure(paths, months)
+    if stale:
+        log(f"structure modifiée : {len(stale)} autre(s) mois reconstruit(s) pour garder la même structure")
+        rebuild(stale)
+    storage.remove_tree(paths.staging())
+    return sorted([*months, *stale])
 
 
-def compile_program(paths: storage.ProgramPaths, log: Callable[[str], None]) -> None:
-    """Étape 6 : fusionne ``retrieved/`` dans les fichiers mensuels ``compiled/``, puis vide la file.
-
-    Les enregistrements supprimés sont conservés avec leur drapeau (archive de
-    l'état brut). Les fichiers de ``retrieved/`` ne sont supprimés qu'une fois
-    les trois types compilés.
+def _months_with_other_structure(paths: storage.ProgramPaths, rebuilt: list[str]) -> list[str]:
+    """Mois de ``processed/`` non reconstruits dont la structure diffère des mois reconstruits.
 
     Parameters
     ----------
     paths : storage.ProgramPaths
         Chemins du programme.
-    log : Callable[[str], None]
-        Journalisation.
+    rebuilt : list[str]
+        Mois qui viennent d'être reconstruits.
+
+    Returns
+    -------
+    list[str]
+        Mois à reconstruire pour homogénéiser la structure (colonnes et types).
     """
-    done: list[Path] = []
-    for kind in storage.KINDS:
-        files = storage.list_parquet(paths.retrieved(kind))
-        storage.merge_into_monthly(
-            files,
-            paths.compiled(kind),
-            key=storage.RAW_KEYS[kind],
-            schema=storage.RAW_SCHEMAS[kind],
-            required=storage.RAW_REQUIRED[kind],
-            log=log,
-        )
-        done.extend(files)
-    for path in done:
-        path.unlink()
+    folder = paths.processed()
+    reference = next(
+        (
+            pl.read_parquet_schema(folder / f"{m}.parquet")
+            for m in rebuilt
+            if (folder / f"{m}.parquet").exists()
+        ),
+        None,
+    )
+    if reference is None:
+        return []
+    others = [f for f in storage.list_parquet(folder) if f.stem not in rebuilt]
+    return [f.stem for f in others if pl.read_parquet_schema(f) != reference]
 
 
-def _read_batch(paths: storage.ProgramPaths, kind: str, name: str) -> pl.DataFrame:
-    """Lit le fichier d'un lot, ou une table vide typée s'il est absent.
+def _load_references(paths: storage.ProgramPaths, kind: str) -> pl.DataFrame:
+    """Charge tous les mois de ``latest/<kind>`` en une table (une ligne par clé).
 
     Parameters
     ----------
@@ -616,16 +758,82 @@ def _read_batch(paths: storage.ProgramPaths, kind: str, name: str) -> pl.DataFra
         Chemins du programme.
     kind : str
         ``enrollments`` ou ``tracked_entities``.
-    name : str
-        Nom du fichier de lot.
 
     Returns
     -------
     pl.DataFrame
-        Contenu du lot.
+        Références, ou table vide typée si aucun fichier.
     """
-    path = paths.retrieved(kind) / name
-    return pl.read_parquet(path) if path.exists() else pl.DataFrame(schema=storage.RAW_SCHEMAS[kind])
+    lf = storage.scan_monthly(paths.latest(kind))
+    if lf is None:
+        return pl.DataFrame(schema=storage.RAW_SCHEMAS[kind])
+    # Garde-fou : une clé en double démultiplierait les lignes à la jointure.
+    return lf.collect().unique(subset=storage.RAW_KEYS[kind], keep="first")
+
+
+def _rebuild_month(
+    paths: storage.ProgramPaths,
+    month: str,
+    enrollments: pl.DataFrame,
+    tracked_entities: pl.DataFrame,
+    meta: Metadata,
+) -> int:
+    """Réécrit un mois de ``processed/`` à partir du même mois de ``latest/events``.
+
+    Par morceaux de ``config.REBUILD_CHUNK_ROWS`` lignes : chaque morceau est
+    décodé et joint (fonctions v1 inchangées), privé des lignes supprimées et
+    des drapeaux (règle de l'upsert v1), écrit en ``_staging/``, puis les
+    morceaux sont réunis en flux dans le fichier mensuel. Un mois sans ligne
+    active supprime le fichier.
+
+    Parameters
+    ----------
+    paths : storage.ProgramPaths
+        Chemins du programme.
+    month : str
+        Mois (``AAAA-MM`` ou ``unknown``).
+    enrollments : pl.DataFrame
+        Tous les enrôlements compilés.
+    tracked_entities : pl.DataFrame
+        Tous les tracked entities compilés.
+    meta : Metadata
+        Métadonnées du run.
+
+    Returns
+    -------
+    int
+        Nombre de lignes écrites.
+    """
+    source = paths.latest("events") / f"{month}.parquet"
+    target = paths.processed() / f"{month}.parquet"
+    events = pl.read_parquet(source) if source.exists() else pl.DataFrame(schema=contracts.RAW_EVENTS_SCHEMA)
+    parts: list[Path] = []
+    n_rows = 0
+    for offset in range(0, events.height, config.REBUILD_CHUNK_ROWS):
+        df = toolbox.enrich_batch(
+            events.slice(offset, config.REBUILD_CHUNK_ROWS),
+            enrollments,
+            tracked_entities,
+            meta.df_stage_de,
+            meta.df_org_levels,
+            meta.de_options_map,
+            meta.multi_de,
+        )
+        df = df.filter(storage.active_rows(df.columns)).drop(config.DELETED_FLAGS, strict=False)
+        if df.is_empty():
+            continue
+        df = contracts.enforce_schema(df, contracts.PROCESSED_SCHEMA, required=contracts.PROCESSED_REQUIRED)
+        part = paths.staging() / month / f"{len(parts):04d}.parquet"
+        storage.write_parquet_atomic(df, part)
+        parts.append(part)
+        n_rows += df.height
+        del df
+    del events
+    if parts:
+        storage.write_parts_atomic(parts, target)
+    else:
+        target.unlink(missing_ok=True)
+    return n_rows
 
 
 def memory_mb() -> tuple[float, float]:

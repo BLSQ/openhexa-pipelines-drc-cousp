@@ -365,3 +365,23 @@ def test_enrich_events_porte_enrollment_deleted() -> None:
     )
     # Enrôlement introuvable : drapeau nul, la ligne sera exclue en aval.
     assert out.sort("event_id")["enrollment_deleted"].to_list() == [False, None]
+
+
+def test_references_modifiees_envoient_updated_after() -> None:
+    """Les références modifiées sont demandées par updatedAfter, sans liste d'UID."""
+    tracker = _fake(4)
+    df_enrollments, df_tei = toolbox.fetch_updated_references(tracker, "P", "2026-12-24T06:00:12")
+    assert df_enrollments.height == df_tei.height == 4
+    for endpoint, params in tracker.api.calls:
+        assert params["updatedAfter"] == "2026-12-24T06:00:12", endpoint
+        assert "trackedEntities" not in params
+        assert "enrollments" not in params
+    assert tracker.api.calls[0][1]["includeDeleted"] == "true"  # enrôlements supprimés compris
+
+
+def test_sans_updated_after_parametres_inchanges() -> None:
+    """Sans updated_after, les requêtes v1 restent identiques (pas de updatedAfter)."""
+    tracker = _fake(3)
+    toolbox.get_tracked_entities(tracker, "P", tracked_entity_ids=["t1"])
+    toolbox.get_enrollments(tracker, "P", enrollment_ids=["e1"])
+    assert all("updatedAfter" not in params for _endpoint, params in tracker.api.calls)
