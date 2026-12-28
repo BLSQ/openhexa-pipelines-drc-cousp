@@ -2,7 +2,8 @@
 
 Pourquoi le pipeline est construit ainsi. Chaque entrée : le choix, la raison,
 ce qui a été écarté. Avant de remettre une décision en cause, vérifier qu'elle ne
-casse pas la parité avec la v1 (`tests/test_parity.py`).
+casse pas les scénarios de bout en bout (`tests/test_pipeline.py`,
+`test_scenario_*`), qui fixent le comportement attendu.
 
 ## Contexte
 
@@ -22,7 +23,7 @@ pour comparaison.
 | Sortie | une table en base par programme | parquet mensuels par programme |
 | Mémoire | tout l'incrément | lots de `MAX_ROWS_PER_BATCH` points de données |
 | Pagination | `page=1..n` | curseur `updatedAt`, toujours `page=1` |
-| Données brutes | non conservées | `data/raw/` (supprimés compris) |
+| Données brutes | non conservées | `data/latest/` (supprimés compris) |
 | Filigrane | table `dhis2_extract_state` | `state/watermarks.json` |
 | Crash | travail perdu | lots extraits repris |
 | Runs simultanés | possibles | verrou |
@@ -62,35 +63,41 @@ fichier, la fusion est locale à un mois.
 `/tracker/events` (doc 2.41) ; le mois ne peut donc pas servir à découper
 l'extraction, seulement le stockage.
 
-## D5 — Enrichissement par lot avec ses propres références (parité v1)
+## D5 — Enrichissement par lot avec ses propres références (parité v1) — *remplacée par D16*
 
-**Choix** : chaque lot est enrichi avec les enrôlements et TEI récupérés **avec
+**Choix (ancien)** : chaque lot est enrichi avec les enrôlements et TEI récupérés **avec
 lui**, par les fonctions v1 inchangées, puis fusionné par `event_id`.
 **Raison** : reproduire exactement la v1, y compris sa limite : une modification
 d'attribut TEI sans modification d'événement n'est pas propagée.
-**Écarté** : enrichir depuis `compiled/` (TEI toujours à jour) — meilleur, mais
+**Écarté** : enrichir depuis `latest/` (TEI toujours à jour) — meilleur, mais
 diverge de la v1 ; envisageable une fois la v1 retirée (ajouter alors
 `trackedEntities?updatedAfter`).
 
 ## D6 — Règle de fusion = upsert v1
 
-**Choix** : pour chaque `event_id` du lot, toutes les anciennes lignes sont
-remplacées ; lignes d'un événement ou enrôlement supprimé retirées (nuls =
-faux) ; drapeaux non écrits dans `processed/`. En cas de doublon entre lots, le
-fichier le plus récent gagne.
+**Choix** : pour chaque clé du lot, toutes les anciennes lignes sont remplacées
+dans `latest/` ; en cas de doublon entre lots, le fichier le plus récent
+gagne. Dans `processed/` (reconstruit, D16), les lignes d'un événement ou
+enrôlement supprimé sont retirées (nuls = faux) et les drapeaux ne sont pas
+écrits.
 **Raison** : identique à `db_operations.upsert_events` de la v1.
 
-## D7 — Étape 5 avant étape 6 ; `retrieved/` comme file d'attente
+## D7 — Compiler, puis reconstruire ; `_queue/` vidé en dernier
 
-**Choix** : enrichir depuis `retrieved/`, puis compiler, puis supprimer
-`retrieved/`. Les lots restés après un crash sont traités en premier.
-**Raison** : D5 exige les références propres à chaque lot, disponibles seulement
-dans `retrieved/`. Le filigrane n'avançant qu'après succès, la plage est
-ré-extraite au run suivant ; la fusion étant idempotente, c'est sans effet.
+**Choix** : compiler `_queue/` dans `latest/` (étape 5), reconstruire les
+mois concernés de `processed/` (étape 6), **puis** vider `_queue/` (étape 7).
+Les lots restés après un crash sont refusionnés et leurs mois reconstruits au
+run suivant.
+**Raison** : la file désigne les mois à reconstruire ; la vider avant l'étape 6
+perdrait cette information en cas d'arrêt. Le filigrane n'avançant qu'après
+succès, la plage est ré-extraite au run suivant ; la fusion étant idempotente,
+c'est sans effet.
+**Écarté** : un fichier d'état « mois en attente » (une source de vérité de
+plus, à tenir cohérente avec la file).
 
-## D8 — Supprimés gardés dans `compiled/`, retirés de `processed/`
+## D8 — Supprimés gardés dans `latest/`, retirés de `processed/`
 
-**Raison** : `compiled/` est l'archive brute (traçabilité des suppressions) ;
+**Raison** : `latest/` est l'archive brute (traçabilité des suppressions) ;
 `processed/` doit égaler la table v1, qui ne contient que les lignes actives.
 
 ## D9 — `full_refresh` : reconstruire à côté, puis échanger
@@ -114,10 +121,11 @@ run qui trouve un verrou actif s'arrête **en succès** avec un avertissement.
 **Raison** : un run planifié (toutes les 3 h) peut tomber pendant un long
 rechargement ; ce n'est pas une erreur. Le battement évite un verrou bloqué à
 vie après un pod tué.
-**Limites connues** : battement seulement à l'étape 4 (une fusion de plus de
-60 min pourrait laisser un autre run prendre le verrou) ; `release()` ne vérifie
-pas le propriétaire ; lecture puis écriture non atomique. Correctifs simples si
-nécessaire : battement pendant les fusions, vérification du `run_id`.
+**Limites connues** : battement après chaque lot extrait, après l'étape 4b et
+après chaque mois reconstruit, mais pas pendant la compilation (une fusion de
+plus de 60 min pourrait laisser un autre run prendre le verrou) ; `release()`
+ne vérifie pas le propriétaire ; lecture puis écriture non atomique. Correctifs
+simples si nécessaire : battement pendant les fusions, vérification du `run_id`.
 
 ## D12 — Un programme en échec n'arrête pas les autres
 
@@ -131,7 +139,7 @@ avec la liste des échecs.
 tables v1) ; toute autre colonne est acceptée en `String`.
 **Raison** : les attributs TEI et niveaux géographiques varient d'un programme et
 d'une époque à l'autre ; les figer casserait le pipeline à chaque nouvel attribut.
-Une colonne nouvelle est nulle dans les anciens fichiers (comme
+Une colonne nouvelle est nulle dans les fichiers pas encore reconstruits (comme
 `ALTER TABLE ADD COLUMN` en v1) ; une colonne obsolète disparaît au prochain
 `full_refresh`.
 
@@ -148,6 +156,100 @@ Une colonne nouvelle est nulle dans les anciens fichiers (comme
 dossier de code : sur OpenHexa, le code s'exécute depuis un dossier générique
 `./pipeline/`.
 
+## D16 — `processed/` reconstruit depuis `latest/` (références à jour)
+
+**Choix** : `processed/` est une table **dérivée** de `latest/`. Chaque run
+compile la file, puis réécrit en entier les mois concernés de `processed/` à
+partir du même mois de `latest/events`, joint à **tous** les enrôlements et
+TEI compilés (chargés une fois par programme). En incrémental, l'étape 4b met
+aussi en file les enrôlements et TEI modifiés depuis le filigrane
+(`updatedAfter`), même sans modification d'événement. Les mois concernés sont
+ceux des événements de la file et ceux qui contiennent un événement lié à une
+référence de la file. Un mois est traité par morceaux de `REBUILD_CHUNK_ROWS`
+lignes, réunis en flux. Paramètre `rebuild_processed_only` : reconstruit tous
+les mois sans extraction (changement de libellés ou de hiérarchie).
+**Raison** : une correction d'attribut TEI, un enrôlement clôturé ou supprimé
+sans modification d'événement n'étaient jamais propagés (limite de la v1,
+reproduite par D5) : la comparaison en production montrait des écarts
+`updated_at_tei` et attributs sur les mois récents, et des événements gardés
+alors que leur enrôlement est supprimé. `processed/` garde le format attendu par
+les analyses (une table longue par mois), sans jointure à faire en aval. Les
+fonctions v1 d'enrichissement sont réutilisées telles quelles ; seules leurs
+entrées changent.
+**Conséquences** :
+- même contenu d'événements que la v1 ; écart **voulu** sur les colonnes
+  d'enrôlement et de TEI (v1 périmée), couvert par
+  `test_scenario_references_modifiees_sans_evenement` et séparé dans
+  `scripts/compare_with_v1.py` ;
+- chaque mois reconstruit porte toutes les colonnes d'attributs connues ; si
+  cette structure change (nouvel attribut, nouveau niveau géographique), les
+  autres mois de `processed/` au schéma différent sont reconstruits dans le
+  même run : tous les fichiers mensuels gardent le même schéma (D18) ;
+- DHIS2 met à jour `updatedAt` d'un TEI quand un de ses événements change : les
+  mois récents sont reconstruits à presque chaque run ;
+- après déploiement, un `full_refresh` est nécessaire pour rafraîchir les
+  références déjà compilées (l'étape 4b ne voit que les modifications
+  postérieures au filigrane).
+**Écarté** :
+- table TEI séparée, jointe à la lecture (format v1 perdu, jointure à
+  reporter dans chaque analyse) ;
+- `full_refresh` périodique seul (références périmées jusqu'à une semaine) ;
+- références de `latest/` en un seul fichier par type (la lecture de tous les
+  mois une fois par programme suffit ; garde `merge_into_monthly` tel quel).
+
+## D17 — Arborescence : un dossier par rôle, puis par programme
+
+**Choix** : `data/processed/<p>/` (données finales), `data/latest/<p>/<kind>/`
+(archive brute), `data/_queue/<p>/<kind>/` (file d'attente),
+`data/_rebuild/<p>/{processed,latest}/` (rechargement en cours). Si
+`latest/<p>/events` est vide, le filigrane est ignoré (tout l'historique).
+**Raison** : `processed/<p>/` reste le point d'entrée des analyses ; le nom
+`compiled` laissait croire à des données traitées ; le programme est au même
+niveau partout ; le préfixe `_` signale les dossiers internes ; `_rebuild/`
+ne répète plus le nom du programme. Le garde-fou protège `processed/` si les
+dossiers sont supprimés sans `state/watermarks.json`.
+**Écarté** : tout regrouper sous `data/<p>/` (perd `processed/` comme dossier
+unique des données finales).
+**Migration** : supprimer l'ancienne arborescence (`data/raw/`, `data/processed/`,
+`data/_rebuild/`) et `state/watermarks.json`, puis lancer un run.
+
+## D18 — Même structure pour tous les mois ; colonnes jamais retirées en incrémental
+
+**Choix** : après les mois concernés, l'étape 6 reconstruit aussi tout autre
+mois de `processed/` dont le schéma (noms et types de colonnes) diffère des mois
+reconstruits. Une colonne d'attribut n'est jamais retirée par un run
+incrémental : un attribut retiré dans DHIS2 (ou dont toutes les valeurs sont
+effacées) garde sa colonne, vide pour les TEI rechargés depuis, ancienne valeur
+pour les autres. Seul un `full_refresh` (qui reconstruit `latest/` à partir de
+rien) la retire, de tous les mois à la fois.
+**Raison** : les fichiers mensuels se réunissent en une seule table sans écart
+de colonnes ; une colonne qui disparaît d'un run à l'autre casserait les
+analyses et tableaux de bord qui la lisent. Le contrôle ne lit que les
+en-têtes parquet (coût négligeable) ; une reconstruction complète n'a lieu que
+lorsque la structure change.
+**Fonctionnement** : la fusion de `latest/tracked_entities` concatène en
+diagonale les lignes gardées et les nouvelles, ce qui garde la colonne même si
+toutes les lignes d'un mois sont remplacées.
+**Écarté** : retirer en incrémental les colonnes devenues entièrement vides
+(structure instable, colonnes qui disparaissent sans avertissement) ;
+reconstruire tous les mois à chaque run (coût inutile quand la structure ne
+change pas).
+
+## D19 — Tests : comportement attendu explicite, sans comparaison avec la v1
+
+**Choix** : les scénarios de bout en bout (`tests/test_pipeline.py`,
+`test_scenario_*`) lancent les étapes sur un faux DHIS2 et vérifient
+explicitement le résultat dans `processed/` : événements présents, valeurs
+décodées, colonnes d'enrôlement et de personne, supprimés écartés, archive
+brute, filigrane. Aucun test ne charge le code de la v1.
+**Raison** : la v1 sera supprimée ; un test qui compare à la v1 serait alors
+ignoré ou en échec, et le comportement attendu ne serait écrit nulle part. Un
+résultat attendu explicite reste valable sans la v1 et documente la règle.
+**Écarté** : `tests/test_parity.py`, qui chargeait `../dhis2_tracker_extract/toolbox.py`
+et comparait les deux sorties ligne à ligne (supprimé). La comparaison avec
+la v1 se fait en production, le temps de la migration, avec
+`scripts/compare_with_v1.py`.
+
 ## Conversion des dates texte
 
 `toolbox.py` convertit les dates DHIS2 par `.cast(pl.Datetime, strict=False)`,
@@ -161,4 +263,10 @@ avec la v1 lors du passage à Polars 2, avec un format explicite.
 
 - Vérifier sur l'instance : tri `order=updatedAt:asc`, millisecondes dans
   `updatedAfter`, bornes inclusives ou exclusives.
-- Ajuster `MAX_ROWS_PER_BATCH` d'après les logs mémoire du premier backfill.
+- `MAX_ROWS_PER_BATCH` porté à 1 000 000 et `REBUILD_CHUNK_ROWS` fixé à
+  3 000 000 d'après le premier backfill (~2 Go par million de lignes à
+  l'enrichissement, pod de 30 Go) : à confirmer avec les logs `[RAM …]`, et
+  vérifier que 30 Go est bien la limite du pod **pipeline**.
+- Vérifier sur l'instance le volume de `trackedEntities?updatedAfter=` sur un
+  run incrémental, et que la suppression d'un TEI supprime bien ses
+  enrôlements et événements (seuls ceux-ci sont ramenés supprimés).

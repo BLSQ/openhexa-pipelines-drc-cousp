@@ -9,10 +9,18 @@ Détails techniques : `docs/architecture.md`. Raisons des choix :
 
 - **Fichiers uniquement** : aucune écriture en base, aucun dataset. Ne jamais
   toucher aux tables v1 (`mve_*_events`) ni à `dhis2_extract_state`.
-- **Parité avec la v1** (`../dhis2_tracker_extract/`) : `processed/` doit
-  reproduire la table v1 ligne à ligne. Ne pas modifier les fonctions v1 de
-  `toolbox.py` (`get_enrollments`, `get_tracked_entities`, `add_value_norm`,
-  `enrich_events`, décodeur) sans que `tests/test_parity.py` passe.
+- **Comportement de référence** : les scénarios de bout en bout de
+  `tests/test_pipeline.py` (`test_scenario_*`, faux DHIS2) fixent le résultat
+  attendu dans `processed/`. Ne pas modifier l'extraction ni l'enrichissement
+  (`get_enrollments`, `get_tracked_entities`, `add_value_norm`,
+  `enrich_events`, décodeur) sans qu'ils passent. Les tests ne dépendent pas
+  du code v1.
+- **Migration depuis la v1** (`../dhis2_tracker_extract/`) : tant que la v1
+  tourne, `scripts/compare_with_v1.py` vérifie en production le même contenu
+  d'événements ; seul écart voulu (D16) : les colonnes d'enrôlement et de TEI
+  portent la dernière version connue.
+- `processed/` est **dérivé** de `latest/` (reconstruit par mois) : ne jamais
+  y écrire autrement que par `pipeline.rebuild_processed`.
 - **Ne jamais pousser** sur le pipeline `dhis2-extract-events` (v1 en production).
 - `@parameter(default=...)` : valeur **littérale** uniquement (le push lit les
   décorateurs sans exécuter le code). L'org unit racine est dans `config.py`
@@ -20,14 +28,15 @@ Détails techniques : `docs/architecture.md`. Raisons des choix :
 - `workspace.yaml` contient des identifiants : ne jamais l'afficher ni le committer.
 - Imports en nom nu (`import config`, `import toolbox`) : OpenHexa exécute
   `pipeline.py` depuis son dossier. Pas de `__init__.py` à la racine du pipeline.
-- Toute écriture passe par `storage.write_parquet_atomic` et
+- Toute écriture passe par `storage.write_parquet_atomic` (ou
+  `storage.write_parts_atomic` pour un mois en morceaux) et
   `contracts.enforce_schema`, sous `workspace.files_path / config.BASE_DIR`.
 
 ## Tests
 
 ```bash
-# depuis la racine du dépôt — suite lancée seule (pas avec la v1 : les modules
-# `config` / `toolbox` en nom nu se masquent mutuellement)
+# depuis la racine du dépôt — suite lancée seule (pas dans la même session que la
+# suite v1 : les modules `config` / `toolbox` en nom nu se masquent mutuellement)
 python -m pytest dhis2_tracker_extract_v2/tests
 ruff check --config pyproject.toml dhis2_tracker_extract_v2
 ruff format --config pyproject.toml dhis2_tracker_extract_v2

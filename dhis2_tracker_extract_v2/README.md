@@ -31,10 +31,12 @@ flowchart LR
     TEI -- "1 → n" --> ENR -- "1 → n" --> EVT -- "1 → n" --> DV
 ```
 
-Le pipeline part des **événements**, puis ne va chercher que les enrôlements et
-personnes **référencés par ces événements**. Le résultat est au **format long** :
-une ligne par couple (événement × data element), complétée des colonnes de la
-personne, de l'inscription et de la géographie.
+Le pipeline part des **événements**, puis va chercher les enrôlements et
+personnes **référencés par ces événements**, ainsi que ceux **modifiés depuis le
+dernier run** (une personne corrigée sans modification d'événement). Le résultat
+est au **format long** : une ligne par couple (événement × data element),
+complétée des colonnes de la personne, de l'inscription et de la géographie,
+toujours dans leur **dernière version connue**.
 
 ---
 
@@ -49,15 +51,17 @@ flowchart TD
     L{"Un autre run<br/>en cours ?"}
     W["Avertissement<br/>fin en succès"]
     LOOP{{"Pour chaque programme"}}
-    P4["4 · Extraction par lots<br/>→ raw/…/retrieved/"]
-    P5["5 · Enrichissement<br/>→ processed/"]
-    P6["6 · Compilation<br/>retrieved/ → raw/…/compiled/"]
-    P7["7 · Filigrane"]
+    P4["4 · Extraction par lots<br/>→ _queue/"]
+    P4B["4b · Références modifiées<br/>→ _queue/"]
+    P5["5 · Compilation<br/>_queue/ → latest/"]
+    P6["6 · Reconstruction des mois concernés<br/>latest/ → processed/"]
+    P7["7 · Finalisation<br/>vide _queue/"]
+    P8["8 · Filigrane"]
     FIN["Fin<br/>en échec si un programme a échoué"]
 
     P1 --> P2 --> P3 --> L
     L -- oui --> W
-    L -- non --> LOOP --> P4 --> P5 --> P6 --> P7 --> LOOP
+    L -- non --> LOOP --> P4 --> P4B --> P5 --> P6 --> P7 --> P8 --> LOOP
     LOOP -- terminé --> FIN
 ```
 
@@ -66,10 +70,12 @@ flowchart TD
 | 1 | Paramètres | Valide les dates, choisit le mode (voir [Modes](#modes-dexécution)), note l'heure de début du run |
 | 2 | Connexion | Ouvre la connexion DHIS2 et lit la version de l'instance |
 | 3 | Métadonnées | Data elements, option sets, org units → `metadata/*.parquet` (écrasés à chaque run) |
-| 4 | Extraction | Récupère les événements modifiés **par lots** ; 3 fichiers par lot dans `retrieved/` |
-| 5 | Enrichissement | Décode et joint chaque lot, puis met à jour les fichiers mensuels de `processed/` |
-| 6 | Compilation | Met à jour les fichiers mensuels bruts de `compiled/`, puis vide `retrieved/` |
-| 7 | Filigrane | Enregistre l'heure de début du run comme point de départ du prochain |
+| 4 | Extraction | Récupère les événements modifiés **par lots** ; 3 fichiers par lot dans `_queue/` |
+| 4b | Références modifiées | En incrémental : enrôlements et personnes modifiés depuis le filigrane → `_queue/` |
+| 5 | Compilation | Met à jour les fichiers mensuels bruts de `latest/` |
+| 6 | Reconstruction | Réécrit les mois de `processed/` concernés, depuis `latest/` |
+| 7 | Finalisation | Échange le rechargement complet éventuel, puis vide `_queue/` |
+| 8 | Filigrane | Enregistre l'heure de début du run comme point de départ du prochain |
 
 Un programme en échec n'arrête pas les autres ; le run est marqué en échec à la
 fin, avec le nom du programme et de l'étape, par exemple
@@ -102,62 +108,89 @@ flowchart TD
 ```
 
 - Un lot fait environ `MAX_ROWS_PER_BATCH` **points de données** (lignes
-  événement × data element, 500 000 par défaut), quelle que soit la période
+  événement × data element, 1 000 000 par défaut), quelle que soit la période
   couverte : la mémoire reste bornée même pour un historique de plusieurs années.
 - Pour chaque lot, les **enrôlements** et **personnes** référencés sont
   récupérés ; les trois fichiers portent le même nom
   (`<programme>_<début du run>_b001.parquet`).
 - Les événements et enrôlements **supprimés** dans DHIS2 sont aussi récupérés,
-  pour pouvoir les retirer à l'étape 5.
+  pour pouvoir les retirer à l'étape 6.
 - Un événement modifié **pendant** le run est récupéré au run suivant.
+
+### Étape 4b — Références modifiées
+
+En mode incrémental seulement, le pipeline demande aussi à DHIS2 les
+**enrôlements** et **personnes** modifiés depuis le filigrane, même si aucun de
+leurs événements n'a changé : un âge corrigé, un enrôlement clôturé ou supprimé.
+Ils rejoignent `_queue/` (`<programme>_<début du run>_r001.parquet`).
 
 ---
 
-## Étape 5 — Enrichissement et mise à jour de `processed/`
+## Étape 5 — Compilation des données brutes
+
+Pour les trois types bruts (événements, enrôlements, personnes), chaque
+enregistrement de `_queue/` remplace sa version précédente dans `latest/`,
+**supprimés compris** (drapeau `deleted`) : `latest/` est l'archive de la
+dernière version brute de chaque enregistrement.
+
+Les fichiers sont **mensuels par mois de création** (`created_at`) : la date de
+création ne change jamais, un enregistrement reste donc toujours dans le même
+fichier. Sans date de création → `unknown.parquet`.
+
+`_queue/` n'est **pas** vidé ici : il désigne les mois à reconstruire à
+l'étape 6.
+
+---
+
+## Étape 6 — Reconstruction de `processed/`
 
 ```mermaid
 %%{init: {"theme": "neutral", "themeVariables": {"fontFamily": "Barlow", "fontSize": "12px"}}}%%
 flowchart LR
-    R["lot<br/>événements + enrôlements + personnes"]
+    Q["mois concernés<br/>(file _queue/)"]
+    R["latest/events/&lt;mois&gt;<br/>+ tous les enrôlements et personnes"]
     D["décode les codes<br/>→ value_norm"]
     J["ajoute inscription, personne,<br/>libellés, niveaux géo"]
-    M["met à jour les mois<br/>concernés"]
-    O["processed/2026-11.parquet<br/>processed/2026-12.parquet …"]
-    R --> D --> J --> M --> O
+    O["processed/&lt;mois&gt;.parquet<br/>réécrit en entier"]
+    Q --> R --> D --> J --> O
 ```
 
-**Règle de mise à jour** : pour chaque événement présent dans les nouveaux lots,
-**toutes** ses anciennes lignes sont remplacées par **toutes** ses nouvelles
-lignes ; un événement (ou son enrôlement) supprimé dans DHIS2 n'a plus de ligne.
+`processed/` est une table **dérivée** de `latest/` : un mois de `processed/`
+est réécrit en entier à partir du même mois de `latest/events`, joint à la
+**dernière version** des enrôlements et personnes. Mois concernés :
+
+- les mois de création des événements extraits ;
+- les mois contenant un événement dont l'enrôlement ou la personne est dans la
+  file (modifié, ou ramené avec un événement modifié).
+
+Les événements supprimés, ou dont l'enrôlement est supprimé, n'ont pas de ligne.
+
+**Structure identique pour tous les mois** : après ces mois, la structure
+(colonnes et types) des autres fichiers de `processed/` est comparée à celle des
+mois reconstruits. Si elle diffère (nouvel attribut de la personne, nouveau
+niveau géographique), ces mois sont reconstruits aussi (log
+`structure modifiée : N autre(s) mois reconstruit(s)…`). Tous les fichiers
+mensuels se réunissent donc toujours en une seule table sans écart de colonnes.
+Un mois très volumineux est traité par morceaux de `REBUILD_CHUNK_ROWS` lignes
+(3 000 000 par défaut), réunis ensuite dans le fichier mensuel.
 
 ```
-processed/2026-11 (avant)          nouveau lot                      processed/2026-11 (après)
-event  data_element  value         event  data_element  value  supp.   event  data_element  value
-e1     temperature   38            e1     temperature   39     non     e1     temperature   39
-e1     toux          oui           e2     fievre        oui    OUI     e3     sexe          F
-e2     fievre        oui                                               e9     age           34
-e3     sexe          F             e9     age           34     non
+latest/events/2026-11      personnes (dernière version)     processed/2026-11 (réécrit)
+event  personne  supp.       personne  âge                    event  personne  âge
+e1     t1        non         t1        35  ← corrigé          e1     t1        35
+e2     t1        OUI         t2        5                      e3     t2        5
+e3     t2        non
 ```
 
-`e1` modifié (la donnée « toux » retirée disparaît aussi) · `e2` supprimé →
-retiré · `e3` absent du lot → inchangé · `e9` nouveau → ajouté.
-
-Les fichiers sont **mensuels par mois de création** (`created_at`) : la date de
-création ne change jamais, un événement reste donc toujours dans le même
-fichier. Sans date de création → `unknown.parquet`.
+`e1` prend l'âge corrigé de `t1` même sans modification d'événement · `e2`
+supprimé → pas de ligne.
 
 ---
 
-## Étape 6 — Compilation des données brutes
+## Étapes 7 et 8 — Finalisation, filigrane et modes d'exécution
 
-Même mise à jour par mois pour les trois types bruts (événements, enrôlements,
-personnes), mais **les supprimés sont gardés** avec un drapeau `deleted` :
-`compiled/` est l'archive de la dernière version brute de chaque enregistrement.
-Ensuite `retrieved/` est vidé.
-
----
-
-## Étape 7 — Filigrane et modes d'exécution
+Une fois `processed/` à jour, `_queue/` est vidé (et, en rechargement
+complet, les fichiers reconstruits remplacent les fichiers en place).
 
 Le filigrane d'un programme = **heure de début** du dernier run réussi
 (`state/watermarks.json`). Le run suivant reprend à partir de là :
@@ -172,13 +205,17 @@ run B  09:00 ──── fin      → récupère ce qui a été modifié entre 
 ```mermaid
 %%{init: {"theme": "neutral", "themeVariables": {"fontFamily": "Barlow", "fontSize": "12px"}}}%%
 flowchart TD
+    Q0{"rebuild_processed_only ?"}
     Q1{"occurred_after ou<br/>occurred_before rempli ?"}
     Q2{"full_refresh ?"}
-    Q3{"filigrane existant ?"}
+    Q3{"filigrane existant<br/>et latest/ non vide ?"}
+    M0["<b>Reconstruction seule</b><br/>processed/ réécrit depuis latest/<br/>aucune extraction, filigrane ni lu ni écrit"]
     M1["<b>Fenêtre manuelle</b><br/>filtre sur la date de survenue<br/>filigrane ni lu ni écrit"]
     M2["<b>Rechargement complet</b><br/>tout l'historique,<br/>reconstruit à côté puis échangé"]
     M3["<b>Incrémental</b><br/>depuis le filigrane"]
     M4["<b>Première exécution</b><br/>tout l'historique"]
+    Q0 -- oui --> M0
+    Q0 -- non --> Q1
     Q1 -- oui --> M1
     Q1 -- non --> Q2
     Q2 -- oui --> M2
@@ -189,10 +226,16 @@ flowchart TD
 
 | Mode | Ce qui est extrait | Filigrane |
 |---|---|---|
-| Première exécution | tout l'historique | écrit |
+| Première exécution (ou `latest/` vide) | tout l'historique | écrit |
 | Incrémental | modifié depuis le filigrane | écrit |
 | Fenêtre manuelle | événements survenus dans la fenêtre | ni lu ni écrit |
 | Rechargement complet (`full_refresh`) | tout l'historique | écrit |
+| Reconstruction seule (`rebuild_processed_only`) | rien : `processed/` est réécrit depuis `latest/` | ni lu ni écrit |
+
+**Reconstruction seule** : utile après un changement de libellés d'options ou
+de hiérarchie géographique dans DHIS2. Les métadonnées sont rechargées, puis
+tous les mois de `processed/` sont réécrits, sans extraire d'événements. Ne se
+combine ni avec `full_refresh` ni avec une fenêtre manuelle.
 
 **Rechargement complet** : tout est reconstruit dans `data/_rebuild/` sans
 toucher aux fichiers en place ; ils ne sont remplacés qu'une fois la
@@ -214,20 +257,28 @@ pipelines/dhis2_tracker_extract_v2/
 │   ├── watermarks.json           {"mve_notification": "2026-12-24T06:00:12", …}
 │   └── run.lock                  présent seulement pendant un run
 └── data/
-    ├── raw/<programme>/
-    │   ├── events/
-    │   │   ├── retrieved/        lots du run en cours (vide après un run réussi)
-    │   │   └── compiled/         2026-11.parquet, 2026-12.parquet…
-    │   ├── enrollments/          idem
-    │   └── tracked_entities/     idem
-    ├── processed/<programme>/    2026-11.parquet, 2026-12.parquet…   ← table d'analyse
-    └── _rebuild/<programme>/     seulement pendant un full_refresh
+    ├── processed/                ← données finales (table d'analyse)
+    │   └── <programme>/          2026-11.parquet, 2026-12.parquet…
+    ├── latest/                   dernière version brute de chaque enregistrement
+    │   └── <programme>/
+    │       ├── events/           2026-11.parquet, 2026-12.parquet…
+    │       ├── enrollments/      idem
+    │       └── tracked_entities/ idem
+    ├── _queue/                   lots du run en cours (vide après un run réussi)
+    │   └── <programme>/{events,enrollments,tracked_entities}/
+    └── _rebuild/                 seulement pendant un full_refresh
+        └── <programme>/{processed,latest/…}/
 ```
 
 | Dossier | Contenu | Supprimés DHIS2 |
 |---|---|---|
-| `raw/…/compiled/` | dernière version brute de chaque enregistrement | gardés (drapeau) |
 | `processed/` | table longue enrichie, prête pour l'analyse | retirés |
+| `latest/` | dernière version brute de chaque enregistrement | gardés (drapeau) |
+| `_queue/`, `_rebuild/` | fonctionnement interne du pipeline, à ignorer | – |
+
+Si les dossiers sont supprimés à la main, le run suivant extrait tout
+l'historique, même si `state/watermarks.json` existe encore (`latest/` vide :
+filigrane ignoré).
 
 ### Lire la table traitée (notebook)
 
@@ -262,8 +313,17 @@ Une ligne par couple (événement × data element) :
 | `value_norm` | calculé | Valeur décodée (libellé d'option ; texte/date/numérique conservés tels quels) |
 | *attributs de la personne* | personne | num_epid, sexe, âge, date de notification… (une colonne par attribut) |
 
-Les attributs de la personne sont nommés d'après leur libellé DHIS2 : un nouvel
-attribut ajoute une colonne (vide dans les mois plus anciens).
+Les attributs de la personne sont nommés d'après leur libellé DHIS2. Tous les
+mois portent **les mêmes** colonnes d'attributs (vides si sans objet) : un
+nouvel attribut fait reconstruire tous les mois à l'étape 6. La lecture
+diagonale ci-dessus reste une précaution sans effet.
+
+Un attribut **retiré** dans DHIS2 (ou dont toutes les valeurs ont été effacées)
+garde sa colonne : les personnes rechargées depuis ont une valeur vide, les
+autres gardent leur ancienne valeur. Les runs incrémentaux ne suppriment jamais
+de colonne, pour ne pas casser les analyses qui la lisent. Seul un
+`full_refresh` la retire, et reconstruit alors tous les mois avec la nouvelle
+structure.
 
 ---
 
@@ -277,6 +337,7 @@ attribut ajoute une colonne (vide dans les mois plus anciens).
 | Événements depuis (`occurred_after`) | Non | – | Fenêtre manuelle : date de survenue minimale (`YYYY-MM-DD`) |
 | Événements jusqu'à (`occurred_before`) | Non | – | Fenêtre manuelle : date de survenue maximale (`YYYY-MM-DD`) |
 | Rechargement complet (`full_refresh`) | Non | `False` | Ré-extrait tout l'historique et reconstruit les fichiers |
+| Reconstruire processed/ sans extraction (`rebuild_processed_only`) | Non | `False` | Réécrit `processed/` depuis `latest/`, sans extraction ni filigrane |
 
 Exemple — tester un seul mois sur un seul programme :
 
@@ -299,10 +360,10 @@ Un programme sans modification depuis le dernier run n'est pas en échec.
 
 | Situation | Ce qui se passe |
 |---|---|
-| Erreur DHIS2 ou run interrompu | Le filigrane n'avance pas ; le run suivant reprend les lots déjà récupérés et ré-extrait la même période (sans doublon) |
+| Erreur DHIS2 ou run interrompu | Le filigrane n'avance pas ; le run suivant reprend les lots restés dans `_queue/` (et donc les mois à reconstruire) et ré-extrait la même période (sans doublon) |
 | Run lancé alors qu'un autre tourne | Avertissement, fin en succès sans rien faire |
 | Run tué sans pouvoir se terminer | Le verrou est considéré abandonné après 60 min |
-| Manque de mémoire | Le dernier log indique l'étape et la mémoire (`[RAM … Mo, pic … Mo]`) ; réduire `MAX_ROWS_PER_BATCH` dans `config.py` |
+| Manque de mémoire | Le dernier log indique l'étape et la mémoire (`[RAM … Mo, pic … Mo]`) ; réduire `MAX_ROWS_PER_BATCH` (extraction) ou `REBUILD_CHUNK_ROWS` (reconstruction) dans `config.py` |
 
 Chaque étape est journalisée avec la mémoire utilisée, par exemple
 `mve_notification : lot 3 : 498211 lignes (61002 événements) -> … [RAM 900 Mo, pic 1400 Mo]`.
@@ -326,7 +387,10 @@ Chaque étape est journalisée avec la mémoire utilisée, par exemple
 - **Données nominatives** : aucun attribut de la personne n'est exclu ; les
   fichiers peuvent contenir des noms et identifiants. Restreindre l'accès au
   workspace en conséquence.
-- Une modification d'un attribut de la personne **sans** modification d'un de ses
-  événements n'est pas reprise : ses lignes gardent l'ancienne valeur jusqu'à la
-  prochaine modification d'un événement ou un `full_refresh`.
+- Une modification d'une personne ou d'un enrôlement **sans** modification d'un
+  de leurs événements est reprise au run incrémental suivant (étape 4b). La v1
+  ne la reprend pas : `processed/` peut donc différer de la table v1 sur les
+  colonnes de la personne et de l'inscription (v1 périmée).
+- Dans DHIS2, modifier un événement met aussi à jour la date de modification de
+  sa personne : l'étape 6 reconstruit donc souvent les mois récents.
 - Les enrôlements sont filtrés par l'org unit racine (descendants compris).
