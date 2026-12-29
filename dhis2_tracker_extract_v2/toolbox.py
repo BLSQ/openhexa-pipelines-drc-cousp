@@ -417,7 +417,10 @@ def get_tracked_entities(
                 **{att["displayName"].strip(): att["value"] for att in row.get("attributes", [])},
             }
             for row in all_teis
-        ]
+        ],
+        # Toutes les lignes comptent pour les colonnes : par défaut polars ne lit que les
+        # 100 premières et perd sans erreur un attribut rare (porté par quelques TEI).
+        infer_schema_length=None,
     )
     # df = df.select(
     #     pl.exclude(

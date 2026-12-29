@@ -163,6 +163,18 @@ def test_get_tracked_entities_pagination_complete() -> None:
     assert "Sexe" in df.columns
 
 
+def test_get_tracked_entities_garde_un_attribut_rare() -> None:
+    """Un attribut porté par un seul TEI, loin après les 100 premiers, garde sa colonne et sa valeur."""
+    tracker = _fake(150)
+    rare = tracker.api.data["tracker/trackedEntities"][-1]
+    rare["attributes"].append({"displayName": "MVE - Pays de provenance", "value": "Ouganda"})
+    df = toolbox.get_tracked_entities(tracker, "P", page_size=50)
+    assert df.height == 150
+    assert "MVE - Pays de provenance" in df.columns
+    values = df.filter(pl.col("MVE - Pays de provenance").is_not_null())
+    assert values.select("tracked_entity_id", "MVE - Pays de provenance").rows() == [("t149", "Ouganda")]
+
+
 def test_get_tracked_entities_filtre_par_uid_et_par_lots(monkeypatch: pytest.MonkeyPatch) -> None:
     """Les TEI sont demandés par lots d'UID séparés par des virgules (2.41)."""
     monkeypatch.setattr(toolbox.config, "UID_BATCH_SIZE", 2)

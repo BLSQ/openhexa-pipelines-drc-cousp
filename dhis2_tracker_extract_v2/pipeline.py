@@ -18,7 +18,7 @@ from openhexa.sdk.pipelines.parameter import DHIS2Widget
 from openhexa.toolbox.dhis2 import DHIS2
 
 
-@pipeline("DHIS2 Tracker Extract MVE v2")
+@pipeline("DHIS2 Tracker Extract MVE v2", timeout=28800)  # 8 * 3600
 @parameter(
     "dhis_con",
     type=DHIS2Connection,
